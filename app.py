@@ -92,7 +92,12 @@ RETEST_BARS = int(os.environ.get("RETEST_BARS", 6))     # how many 5m bars to wa
 RETEST_TOL = float(os.environ.get("RETEST_TOL", 1.5))   # pts of slack around the level
  # If the retest never comes but price is still within this many pts of the
 # level when the wait expires, take it at market instead of dropping it. 0 = off.
-RETEST_CHASE_PTS = float(os.environ.get("RETEST_CHASE_PTS", 3.0))
+RETEST_CHASE_PTS = float(os.environ.get("RETEST_CHASE_PTS", 4.0))
+# Early heads-up: with real-time bars, GET READY goes out while the trigger
+# bar is still forming, a few minutes before it closes and confirms.
+EARLY_ALERT = os.environ.get("EARLY_ALERT", "1") != "0"     # 0 = off
+EARLY_MIN_SEC = int(os.environ.get("EARLY_MIN_SEC", 120))   # judge the bar only after this much of it
+EARLY_MAX_LAG = int(os.environ.get("EARLY_MAX_LAG", 120))   # only when data is this fresh (s)
 RSI_LEN, EMA_FAST, EMA_SLOW = 14, 50, 200
 STOP_PTS      = float(os.environ.get("STOP_PTS", 5.25))       # fixed stop
 TARGET1_PTS   = float(os.environ.get("TARGET1_PTS", 9.0))   # fixed target
@@ -158,6 +163,7 @@ STATE = {
         "last_resolved": True,
     "last_loss": None,       # {"ts", "direction"} of the most recent stop-out
     "pending": None,         # trigger fired, waiting for retest fill (see RETEST_BARS)
+    "early": None,           # heads-up sent for a still-forming trigger bar
     "why_not": [],           # plain-English list of what is blocking an alert right now
     "feed": {"status": "starting", "detail": "", "errors": 0,
              "since": None, "last_ok": None, "backoff_s": 0, "last_http": None},
@@ -459,6 +465,7 @@ def roll_session() -> bool:
     STATE["last_alert_ts"] = 0.0
     STATE["setup"] = None
     STATE["pending"] = None
+    STATE["early"] = None
     STATE["alerts_prev"] = STATE["alerts"][:20]
     STATE["alerts"] = []
     return True
@@ -593,7 +600,7 @@ def lag_text():
             f"check live price before entering")
 
 
-def notify_stage(before, after, alerted, last_price):
+def notify_stage(before, after, alerted, last_price, heads_up=None):
     """Push when a trigger starts waiting for its retest (GET READY), and when
     that wait ends with no entry (CANCEL). Entry pushes come from maybe_alert."""
     if after and after is not before:
@@ -603,8 +610,12 @@ def notify_stage(before, after, alerted, last_price):
         sgn = 1 if d == "LONG" else -1
         mins = max(0, int((after["expires_at"] - time.time()) / 60))
         after["pushed"] = True
-        push(f"GET READY - {d} ES limit {lvl:.2f}",
-             f"Price now {last_price:.2f} ({abs(last_price - lvl):.2f} pts away)\n"
+             first = ("Trigger confirmed (heads-up was sent "
+                 f"{max(1, round((time.time() - heads_up['ts']) / 60))} min ago)"
+                 if heads_up else "Trigger confirmed")
+        push(f"SET LIMIT - {d} ES @ {lvl:.2f}",
+             f"{first}\n"
+             f"Price now {last_price:.2f} ({abs(last_price - lvl):.2f} pts away)\n"   
              f"Stop {lvl - sgn * STOP_PTS:.2f} | Target {lvl + sgn * TARGET1_PTS:.2f}\n"
              f"Good for about {mins} min | Confidence {after['conf']:.0f}%\n"
              f"{lag_text()}", "high", "eyes")
@@ -613,6 +624,80 @@ def notify_stage(before, after, alerted, last_price):
              "Setup ended without an entry. Pull any resting limit order.",
              "default", "x")
   
+def alert_block_reason(direction, entry, now=None):
+    """Why maybe_alert would refuse this entry right now, or None if it would
+    fire. Call with LOCK held."""
+    now = now or time.time()
+    if not in_alert_window():
+        return "outside alert window"
+    if MAX_ALERTS_PER_DAY and STATE["alerts_today"] >= MAX_ALERTS_PER_DAY:
+        return "daily cap"
+    if now - STATE["last_alert_ts"] < COOLDOWN_MIN * 60:
+        return "cooldown"
+    ll = STATE.get("last_loss")
+    if (ll and ll["direction"] == direction
+            and now - ll["ts"] < LOSS_COOLDOWN_MIN * 60):
+        return "loss cooldown"
+    prev = STATE["alerts"][0] if STATE["alerts"] else None
+    if (prev and prev["direction"] == direction
+            and not STATE["last_resolved"]
+            and abs(entry - prev["entry"]) < DUPE_PTS):
+        return "duplicate"
+    return None
+
+
+def early_trigger(ltf, direction, bias, data_ts):
+    """Judge the still-forming 5m bar as if it closed now. Its volume is scaled
+    up to a full bar so a half-built bar is not marked down for low volume."""
+    start_s = ltf.index[-1].timestamp()
+    elapsed = data_ts - start_s
+    if elapsed < EARLY_MIN_SEC:
+        return None
+    elapsed = min(elapsed, 300)
+    bar = ltf.iloc[[-1]].copy()
+    bar["Volume"] = bar["Volume"] * 300 / elapsed
+    pad = bar.copy()                      # eval_trigger ignores the last row
+    pad.index = pad.index + pd.Timedelta(minutes=5)
+    return eval_trigger(pd.concat([ltf.iloc[:-1], bar, pad]), direction, bias), start_s
+
+
+def maybe_early(ltf, setup, bias, avoid, conf_needed, last_price):
+    """GET READY while the trigger bar is still forming, once per bar."""
+    info = data_info()
+    if info["lag_s"] is None or info["lag_s"] > EARLY_MAX_LAG:
+        return                              # delayed data: the forming bar is stale
+    if avoid or abs(bias["z"]) > TRIG_Z_MAX:
+        return
+    d = setup["direction"]
+    res = early_trigger(ltf, d, bias, datetime.fromisoformat(info["data_ts"]).timestamp())
+    if not res:
+        return
+    et, start_s = res
+    if STATE["early"] and STATE["early"]["bar"] == start_s:
+        return                              # already warned about this bar
+    denom = bias["avail"] + et["avail"]
+    conf = 100 * (bias["pts"] + et["pts"]) / denom if denom else 0.0
+    if not et["mandatory_ok"] or conf < conf_needed:
+        return
+    lvl = et["level"]
+    with LOCK:
+        if alert_block_reason(d, lvl):
+            return
+    sgn = 1 if d == "LONG" else -1
+    close_at = start_s + 300
+    mins = max(0, round((close_at - time.time()) / 60))
+    close_et = datetime.fromtimestamp(close_at, timezone.utc).astimezone(ET).strftime("%-I:%M %p")
+    STATE["early"] = {"bar": start_s, "direction": d, "level": lvl,
+                      "close_at": close_at, "ts": time.time(), "conf": round(conf)}
+    print(f"[early] {d} trigger forming, level {lvl}, bar closes {close_et} ET", flush=True)
+    push(f"GET READY - {d} ES, trigger bar forming",
+         f"Confirms when the 5m bar closes at {close_et} ET "
+         f"({'about ' + str(mins) + ' min' if mins else 'closing now'})\n"
+         f"If it holds: limit {lvl:.2f} | Stop {lvl - sgn * STOP_PTS:.2f} | "
+         f"Target {lvl + sgn * TARGET1_PTS:.2f}\n"
+         f"Price now {last_price:.2f} ({abs(last_price - lvl):.2f} pts from the limit)\n"
+         f"Confidence about {conf:.0f}% | {lag_text()}", "high", "eyes")
+
 def maybe_alert(direction, conf, bias, trig):
     if not in_alert_window():
         return False
@@ -1197,7 +1282,24 @@ def scanner_loop():
                     elif maybe_alert(setup["direction"], conf, bias, trig):
                         setup = None  # consumed
                         STATE["ext_z"] = bias["z"]
-            notify_stage(pend, STATE["pending"], STATE["last_alert_ts"] >= now, last_price)
+                elif EARLY_ALERT:
+                    try:
+                        maybe_early(ltf, setup, bias, avoid, conf_needed, last_price)
+                    except Exception as e:
+                        print(f"[warn] early check failed: {type(e).__name__}: {e}", flush=True)
+            # Did the bar we sent GET READY for confirm once it closed?
+            heads_up, early = None, STATE["early"]
+            if early and ltf.index[-1].timestamp() > early["bar"]:
+                fresh = STATE["pending"]
+                if (fresh and fresh is not pend) or STATE["last_alert_ts"] >= now:
+                    heads_up = early
+                else:
+                    push(f"NEVER MIND - {early['direction']} ES",
+                         "The trigger bar closed without confirming. No limit yet - "
+                         "still watching.", "low", "")
+                STATE["early"] = None
+            notify_stage(pend, STATE["pending"], STATE["last_alert_ts"] >= now, last_price,
+                         heads_up)
              
             # ---- "why not firing" readout for the dashboard ----
             why = []
@@ -1241,7 +1343,12 @@ def scanner_loop():
                     why.append(f"Daily cap reached ({MAX_ALERTS_PER_DAY})")
                 if not why:
                     why.append("All gates clear - armed and waiting for the next qualifying 5m bar")
-
+                  
+            if STATE["early"]:
+                e = STATE["early"]
+                why.insert(0, f"GET READY sent: {e['direction']} trigger bar forming, "
+                              f"confirms in {max(0, int((e['close_at'] - now) / 60))} min "
+                              f"(limit {e['level']:.2f} if it holds)")
             with LOCK:
                 STATE["why_not"] = why
                 STATE["last_price"] = round(last_price, 2)
@@ -1388,6 +1495,10 @@ def api_status():
                          "level": STATE["pending"]["level"],
                          "expires_in": max(0, int(STATE["pending"]["expires_at"] - time.time()))
                       } if STATE["pending"] else None),
+            "early": ({"direction": STATE["early"]["direction"],
+                       "level": STATE["early"]["level"],
+                       "closes_in": max(0, int(STATE["early"]["close_at"] - time.time()))
+                      } if STATE["early"] else None),                    
             "alerts": STATE["alerts"], "alerts_prev": STATE["alerts_prev"],
             "alerts_today": STATE["alerts_today"], "session": STATE["alerts_date"],
             "max_alerts": MAX_ALERTS_PER_DAY or None, 
