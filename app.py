@@ -610,7 +610,7 @@ def notify_stage(before, after, alerted, last_price, heads_up=None):
         sgn = 1 if d == "LONG" else -1
         mins = max(0, int((after["expires_at"] - time.time()) / 60))
         after["pushed"] = True
-             first = ("Trigger confirmed (heads-up was sent "
+        first = ("Trigger confirmed (heads-up was sent "
                  f"{max(1, round((time.time() - heads_up['ts']) / 60))} min ago)"
                  if heads_up else "Trigger confirmed")
         push(f"SET LIMIT - {d} ES @ {lvl:.2f}",
