@@ -574,12 +574,10 @@ def data_info():
             src, ts = "Schwab", newest / 1000 + 60
     except Exception:
         pass
+    tv_ts = _tv_newest()
+    if tv_ts:
+        src, ts = "TradingView", tv_ts
     if not ts:
-        return {"src": src, "lag_s": None, "data_ts": None}
-    ts = min(ts, now)
-    return {"src": src, "lag_s": int(now - ts),
-            "data_ts": datetime.fromtimestamp(ts, timezone.utc).isoformat()}
-
 
 def lag_text():
     info = data_info()
@@ -917,9 +915,87 @@ def _sw_frame(minutes):
     return agg if len(agg) else None
 
 
+# ---------------- Real-time overlay: TradingView webhook -----------------
+# A small Pine script on a 1-minute ES1! chart sends each finished 1-minute
+# bar to /api/tv-bar. Those real-time bars replace the tail of Yahoo's delayed
+# 5m/1h bars. Yahoo still supplies the older history. Set TV_SECRET in Render
+# to the same secret typed into the Pine script's settings.
+TV_SECRET = os.environ.get("TV_SECRET", "").strip()
+TV_FRESH_SEC = int(os.environ.get("TV_FRESH_SEC", 300))   # bars older than this = feed down
+_tv = {"bars": {}, "last": 0.0, "n": 0, "rejected": 0}
+_tv_lock = threading.Lock()
+
+
+@app.route("/api/tv-bar", methods=["POST"])
+def api_tv_bar():
+    import json
+    try:
+        d = json.loads(request.get_data(as_text=True) or "{}")
+    except ValueError:
+        return "bad json", 400
+    if not TV_SECRET or d.get("secret") != TV_SECRET:
+        _tv["rejected"] += 1
+        return "bad secret", 403
+    try:
+        t = int(float(d["t"]))
+        bar = (float(d["o"]), float(d["h"]), float(d["l"]), float(d["c"]),
+               float(d.get("v") or 0))
+    except (KeyError, TypeError, ValueError):
+        return "missing fields", 400
+    with _tv_lock:
+        _tv["bars"][t] = bar
+        _tv["last"], _tv["n"] = time.time(), _tv["n"] + 1
+        if len(_tv["bars"]) > 3000:               # keep ~2 days of 1m bars
+            for k in sorted(_tv["bars"])[:-3000]:
+                del _tv["bars"][k]
+    return "ok"
+
+
+def _tv_newest():
+    """Epoch seconds when the newest TradingView bar closed, if the feed is live."""
+    with _tv_lock:
+        if not _tv["bars"] or time.time() - _tv["last"] > TV_FRESH_SEC:
+            return None
+        return max(_tv["bars"]) / 1000 + 60
+
+
+def _tv_frame(minutes):
+    """1m TradingView bars -> N-minute bars. The first bucket is dropped unless
+    the feed was running when it opened, so no bar is half-built."""
+    with _tv_lock:
+        items = sorted(_tv["bars"].items())
+    if not items:
+        return None
+    df = pd.DataFrame([v for _, v in items],
+                      columns=["Open", "High", "Low", "Close", "Volume"],
+                      index=pd.to_datetime([k for k, _ in items], unit="ms", utc=True))
+    agg = df.resample(f"{minutes}min", label="left", closed="left").agg(
+        {"Open": "first", "High": "max", "Low": "min", "Close": "last",
+         "Volume": "sum"}).dropna(subset=["Close"])
+    agg = agg[agg.index >= df.index[0].ceil(f"{minutes}min")]
+    return agg if len(agg) else None
+
+
 def fetch(interval: str, period: str) -> pd.DataFrame:
     df = yahoo_chart(interval, period, session =_scanner_session)
-    if not SCHWAB_ENABLED or interval not in ("5m", "1h"):
+    if interval not in ("5m", "1h"):
+        return df
+    # 1) TradingView real-time bars, when the webhook feed is live
+    if _tv_newest():
+        try:
+            live = _tv_frame(5 if interval == "5m" else 60)
+            if live is not None:
+                df = pd.concat([df[df.index < live.index[0]], live])
+                _note_host("tradingview", 200, f"live: {len(live)} {interval} bars overlaid")
+                return df
+        except Exception as e:
+            _note_host("tradingview", None, f"{type(e).__name__}: {e}")
+            print(f"[warn] tradingview overlay failed: {e}", flush=True)
+    elif TV_SECRET:
+        _note_host("tradingview", None, f"no bars in {TV_FRESH_SEC}s - Yahoo only "
+                                        f"({_tv['n']} received, {_tv['rejected']} rejected)")
+    # 2) Schwab streaming bars, if set up
+    if not SCHWAB_ENABLED:
         return df
     _sw_ensure_started()
     try:
