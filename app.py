@@ -98,6 +98,9 @@ RETEST_CHASE_PTS = float(os.environ.get("RETEST_CHASE_PTS", 4.0))
 EARLY_ALERT = os.environ.get("EARLY_ALERT", "1") != "0"     # 0 = off
 EARLY_MIN_SEC = int(os.environ.get("EARLY_MIN_SEC", 120))   # judge the bar only after this much of it
 EARLY_MAX_LAG = int(os.environ.get("EARLY_MAX_LAG", 120))   # only when data is this fresh (s)
+REALTIME_ONLY = os.environ.get("REALTIME_ONLY", "1") != "0"      # no alerts on delayed data
+STARTUP_QUIET_SEC = int(os.environ.get("STARTUP_QUIET_SEC", 180))  # no alerts right after a restart
+BOOT_TS = time.time()
 RSI_LEN, EMA_FAST, EMA_SLOW = 14, 50, 200
 STOP_PTS      = float(os.environ.get("STOP_PTS", 5.25))       # fixed stop
 TARGET1_PTS   = float(os.environ.get("TARGET1_PTS", 9.0))   # fixed target
@@ -628,6 +631,12 @@ def alert_block_reason(direction, entry, now=None):
     """Why maybe_alert would refuse this entry right now, or None if it would
     fire. Call with LOCK held."""
     now = now or time.time()
+    if now - BOOT_TS < STARTUP_QUIET_SEC:
+        return "just restarted"
+    if REALTIME_ONLY:
+        lag = data_info()["lag_s"]
+        if lag is None or lag > EARLY_MAX_LAG:
+            return "data delayed"
     if not in_alert_window():
         return "outside alert window"
     if MAX_ALERTS_PER_DAY and STATE["alerts_today"] >= MAX_ALERTS_PER_DAY:
@@ -704,19 +713,8 @@ def maybe_alert(direction, conf, bias, trig):
     now = time.time()
     with LOCK:
         roll_session()
-        if MAX_ALERTS_PER_DAY and STATE["alerts_today"] >= MAX_ALERTS_PER_DAY:
-            return False
-        if now - STATE["last_alert_ts"] < COOLDOWN_MIN * 60:
-            return False
-        ll = STATE.get("last_loss")
-        if (ll and ll["direction"] == direction
-                and now - ll["ts"] < LOSS_COOLDOWN_MIN * 60):
-            return False
-        prev = STATE["alerts"][0] if STATE["alerts"] else None
-        if (prev and prev["direction"] == direction
-                and not STATE["last_resolved"]
-                and abs(trig["entry"] - prev["entry"]) < DUPE_PTS):
-            return False
+        if alert_block_reason(direction, trig["entry"], now):
+            return False        
         entry = trig["entry"]
         a5 = trig.get("atr5") or 0.0
         vol_risk = STOP_ATR_MULT * a5 if a5 > 0 else STOP_PTS
@@ -1257,6 +1255,12 @@ def scanner_loop():
                     STATE["pending"] = None
                     setup = None
                     STATE["ext_z"] = bias["z"]
+                elif (px_now <= lvl - STOP_PTS if d == "LONG" else px_now >= lvl + STOP_PTS):
+                    print(f"[retest] {d} price {px_now:.2f} already past the stop, dropping",
+                          flush=True)
+                    STATE["pending"] = None
+                    setup = None
+                    STATE["ext_z"] = bias["z"] 
                 elif touched:
                     t2 = dict(pend["trig"]); t2["entry"] = lvl; t2["limit"] = lvl
                     if maybe_alert(d, pend["conf"], pend["bias"], t2):
@@ -1271,7 +1275,18 @@ def scanner_loop():
                 conf_needed = CONF_MIN if bias.get("in_rth") else CONF_MIN_OVERNIGHT
                 near_mid = abs(bias["z"]) <= TRIG_Z_MAX
                 if trig["mandatory_ok"] and near_mid and not avoid and conf >= conf_needed:
-                    if RETEST_BARS > 0:
+                    d0, lvl0 = setup["direction"], trig["level"]
+                    trig_bar = ltf.index[-2].timestamp()      # the closed bar that triggered
+                    with LOCK:
+                        blocked = alert_block_reason(d0, lvl0, now)
+                    past_stop = (last_price <= lvl0 - STOP_PTS if d0 == "LONG"
+                                 else last_price >= lvl0 + STOP_PTS)
+                    if blocked or past_stop or trig_bar == STATE.get("used_bar"):
+                        print(f"[skip] {d0} trigger at {lvl0}: " + (blocked or (
+                              "price already past the stop" if past_stop else
+                              "this bar was already used")), flush=True)
+                    elif RETEST_BARS > 0:
+                        STATE["used_bar"] = trig_bar
                         STATE["pending"] = {
                             "direction": setup["direction"], "level": trig["level"],
                             "sig_close": trig["entry"], "conf": conf,
