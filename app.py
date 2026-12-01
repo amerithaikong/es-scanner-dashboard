@@ -578,6 +578,10 @@ def data_info():
     if tv_ts:
         src, ts = "TradingView", tv_ts
     if not ts:
+        return {"src": src, "lag_s": None, "data_ts": None}
+    ts = min(ts, now)
+    return {"src": src, "lag_s": int(now - ts),
+            "data_ts": datetime.fromtimestamp(ts, timezone.utc).isoformat()}
 
 def lag_text():
     info = data_info()
