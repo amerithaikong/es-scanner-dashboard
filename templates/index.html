@@ -6,10 +6,8 @@
 <title>ES Regime Scanner</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/luxon@3.4.4/build/global/luxon.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-luxon@1.3.1/dist/chartjs-adapter-luxon.umd.min.js"></script>
-<style>
 :root{
   --bg:#0B0E14; --panel-solid:#121722; --inset:#1A2133; --line:#232B3D;
   --text:#E8EAF2; --muted:#8B93A8; --dim:#4A5268;
@@ -172,6 +170,7 @@ details.prev .alert{opacity:.75}
       <h2>Price
         <span style="display:flex;gap:10px;align-items:center">
           <span class="tag" id="chartTag">regression channel · 1H, best of 40/20 bars</span>
+          <button id="viewBtn" class="tfsel" type="button">Flat view</button>
           <select id="tfSel" class="tfsel" aria-label="Chart timeframe">
             <option value="5m" selected>5m</option>
             <option value="15m">15m</option>
@@ -179,14 +178,7 @@ details.prev .alert{opacity:.75}
           </select>
         </span>
       </h2>
-      <div id="chartWrap"><canvas id="chart"></canvas></div>
-      <div class="legend">
-        <span><i class="px"></i>close</span>
-        <span><i></i>regression midline</span>
-        <span><i class="dash"></i>&plusmn;1&sigma;</span>
-        <span><i class="dot"></i>&plusmn;2.5&sigma;</span>
-        <span><i class="zone"></i>pullback zone (setup arms here)</span>
-      </div>
+   <div id="chartWrap"><canvas id="chart" style="width:100%;height:100%;display:block;cursor:crosshair"></canvas></div>       
     </div>
 
     <div class="card c-alerts">
@@ -235,33 +227,8 @@ details.prev .alert{opacity:.75}
 <script>
 const $ = id => document.getElementById(id);
 const DT = luxon.DateTime;
-let chart, lastPrice = null, hoverIdx = null, hoverPx = null;
-
+let lastPrice = null, hoverIdx = null, chartStatus = null;
 const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
-const leadDot = {
-  id: 'leadDot',
-  afterDatasetsDraw(c){
-    const meta = c.getDatasetMeta(0);
-    if(!meta.data.length) return;
-    const idx = hoverIdx != null ? hoverIdx : meta.data.length - 1;
-    const pt = meta.data[idx];
-    const d0 = c.data.datasets[0].data;
-    const up = idx > 0 ? d0[idx].y >= d0[idx-1].y : true;
-    const col = up ? css('--long') : css('--short');
-    const ctx = c.ctx, t = (Date.now() % 1600) / 1600;
-    const lineX = hoverIdx != null && hoverPx != null ? hoverPx : pt.x;
-    ctx.save();
-    ctx.beginPath();                     // expanding pulse ring
-    ctx.arc(pt.x, pt.y, 4 + t*14, 0, Math.PI*2);
-    ctx.strokeStyle = col + Math.round((1-t)*128).toString(16).padStart(2,'0');
-    ctx.lineWidth = 2;
-    ctx.stroke();
-    ctx.shadowColor = col; ctx.shadowBlur = 12;   // glowing core
-    ctx.beginPath(); ctx.arc(pt.x, pt.y, 4.5, 0, Math.PI*2);
-    ctx.fillStyle = col; ctx.fill();
-    ctx.restore();
-  }
-};  
 
 function fmt(n, d=2){ return n==null ? '—' : Number(n).toFixed(d); }
 const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
@@ -280,116 +247,215 @@ function aRow(text){
 const passCount = fs => { const live = fs.filter(f => !f.na); return `${live.filter(f => f.ok).length} / ${live.length}`; };
 const pts = n => Number(n).toFixed(2).replace(/\.?0+$/, '');
 
-function buildChart(){
-  const ctx = $('chart').getContext('2d');
-  chart = new Chart(ctx, {
-    type:'line',
-    data:{datasets:[
-      {label:'ES 5m close', data:[], parsing:false, borderColor:css('--text'),
-       borderWidth:1.6, pointRadius:0, pointHitRadius:6, tension:0, order:1,
-       segment:{borderColor: c => (hoverIdx != null && c.p0DataIndex >= hoverIdx)
-                ? '#3A4258' : undefined}},
-      {label:'LR mid', data:[], parsing:false, borderColor:css('--amber'),
-       borderWidth:1.4, pointRadius:0, borderDash:[], order:2},
-      {label:'+1σ', data:[], parsing:false, borderColor:css('--amber')+'88',
-       borderWidth:1, pointRadius:0, borderDash:[5,4], order:3},
-      {label:'-1σ', data:[], parsing:false, borderColor:css('--amber')+'88',
-       borderWidth:1, pointRadius:0, borderDash:[5,4], order:4},
-      {label:'+2.5σ', data:[], parsing:false, borderColor:css('--amber')+'44',
-       borderWidth:1, pointRadius:0, borderDash:[2,4], order:5},
-      {label:'-2.5σ', data:[], parsing:false, borderColor:css('--amber')+'44',
-       borderWidth:1, pointRadius:0, borderDash:[2,4], order:6},
-      // shaded setup zone: zoneA (outer edge) filled to zoneB (inner edge)
-      {label:'zoneB', data:[], parsing:false, borderWidth:0, pointRadius:0, order:8},
-      {label:'setup zone', data:[], parsing:false, borderWidth:0, pointRadius:0,
-       backgroundColor:css('--amber-dim'), fill:'-1', order:7},
-    ]},
-    options:{
-      responsive:true, maintainAspectRatio:false, animation:false,
-      onHover(e, actives, c){
-        const pts = c.data.datasets[0].data;
-        if(!pts.length || e.x == null) return;
-        const xv = c.scales.x.getValueForPixel(e.x);
-        let best = 0, bd = Infinity;
-        for(let i = 0; i < pts.length; i++){
-          const d = Math.abs(pts[i].x - xv);
-          if(d < bd){ bd = d; best = i; }
-        }
-        hoverIdx = best;
-        hoverPx = e.x;
-        $('lastPx').textContent = pts[best].y.toFixed(2);
-      },
-      interaction:{mode:'nearest', intersect:false},
-      plugins:{
-        legend:{display:false},
-        tooltip:{
-          animation:false,
-          backgroundColor:'#121722', borderColor:css('--line'), borderWidth:1,
-          titleFont:{family:'JetBrains Mono', size:11},
-          bodyFont:{family:'JetBrains Mono', size:12},
-          filter: i => i.datasetIndex === 0,
-          callbacks:{
-            title: items => items.length ? DT.fromMillis(items[0].parsed.x).setZone('America/Los_Angeles')
-              .toFormat('ccc dd LLL yyyy · HH:mm') : '',
-            label: i => ' ' + i.parsed.y.toFixed(2)
-          }
-        }
-      },
-      scales:{
-        x:{type:'time', adapters:{date:{zone:'America/Los_Angeles'}},
-           time:{tooltipFormat:'dd LLL HH:mm',
-                 displayFormats:{hour:'HH:mm', day:'dd LLL'}},
-           grid:{color:'#1A2133'},
-           ticks:{color:css('--muted'), font:{family:'JetBrains Mono', size:10},
-                  maxRotation:0, autoSkipPadding:24},
-           title:{display:true, text:'Pacific time', color:css('--dim'),
-                  font:{family:'Archivo', size:10}}},
-        y:{position:'right', grid:{color:'#1A2133'},
-           ticks:{color:css('--muted'), font:{family:'JetBrains Mono', size:11},
-                  callback:v=>v.toFixed(0)},
-           title:{display:true, text:'ES price (pts)', color:css('--dim'),
-                  font:{family:'Archivo', size:10}}}
-      }
-    },
-    plugins:[leadDot]
-  });
+// ---- Price chart: line + regression channel + sigma field, flat or tilted 3D ----
+const CH = { pts: [], reg: null, tf: '5m', yaw: -0.5, pitch: 0.3, yawT: -0.5, pitchT: 0.3,
+             zoom: 1, drag: null, mx: null, flat: false, biasShown: 0, W: 0, H: 0 };
+const cv = $('chart'), cx = cv.getContext('2d');
+function sizeChart(){
+  const r = cv.getBoundingClientRect(); CH.W = r.width; CH.H = r.height;
+  cv.width = r.width * devicePixelRatio; cv.height = r.height * devicePixelRatio;
+  cx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+}
+new ResizeObserver(sizeChart).observe(cv); sizeChart();
+
+function setFlat(on){
+  CH.flat = on; CH.yawT = on ? 0 : -0.5; CH.pitchT = on ? 0 : 0.3;
+  $('viewBtn').textContent = on ? '3D view' : 'Flat view';
+}
+$('viewBtn').addEventListener('click', () => setFlat(!CH.flat));
+cv.addEventListener('mousedown', e => { CH.drag = [e.clientX, e.clientY]; cv.style.cursor = 'grabbing'; });
+addEventListener('mouseup', () => { CH.drag = null; cv.style.cursor = 'crosshair'; });
+cv.addEventListener('mousemove', e => {
+  CH.mx = e.clientX - cv.getBoundingClientRect().left;
+  if(!CH.drag) return;
+  CH.yaw += (e.clientX - CH.drag[0]) * 0.008;
+  CH.pitch = Math.max(-0.15, Math.min(1.05, CH.pitch + (e.clientY - CH.drag[1]) * 0.006));
+  CH.yawT = CH.yaw; CH.pitchT = CH.pitch; CH.drag = [e.clientX, e.clientY];
+  if(CH.flat){ CH.flat = false; $('viewBtn').textContent = 'Flat view'; }
+});
+cv.addEventListener('mouseleave', () => {
+  CH.mx = null; hoverIdx = null;
+  $('lastPx').textContent = lastPrice != null ? lastPrice.toFixed(2) : '——.—';
+});
+cv.addEventListener('wheel', e => {
+  e.preventDefault(); CH.zoom = Math.max(0.7, Math.min(1.8, CH.zoom * (e.deltaY < 0 ? 1.07 : 0.94)));
+}, {passive:false});
+
+const ZF = -45, ZB = 45, PADL = 78, PADR = 70;
+function proj(x, y, z){
+  const cy = Math.cos(CH.yaw), sy = Math.sin(CH.yaw), cp = Math.cos(CH.pitch), sp = Math.sin(CH.pitch);
+  let x2 = x*cy - z*sy, z2 = x*sy + z*cy; const y2 = y*cp - z2*sp; z2 = y*sp + z2*cp;
+  const f = 900 / (z2 + 900), sc = (CH.W - PADL - PADR) / 370 * CH.zoom;
+  return [PADL + (CH.W - PADL - PADR) / 2 + x2*f*sc, CH.H/2 - 8 - y2*f*sc];
+}
+function quad(a, b, c, d, fill){
+  cx.beginPath(); cx.moveTo(...a); cx.lineTo(...b); cx.lineTo(...c); cx.lineTo(...d);
+  cx.closePath(); cx.fillStyle = fill; cx.fill();
+}
+function poly(ps, col, w, dash){
+  cx.setLineDash(dash || []); cx.strokeStyle = col; cx.lineWidth = w || 1; cx.beginPath();
+  ps.forEach((q, i) => i ? cx.lineTo(...q) : cx.moveTo(...q)); cx.stroke();
+  cx.setLineDash([]); cx.lineWidth = 1;
+}
+function tagBox(x, y, txt, bg){
+  cx.font = '11px ' + css('--mono'); const w = cx.measureText(txt).width + 10;
+  cx.fillStyle = bg; cx.fillRect(x, y - 9, w, 18); cx.fillStyle = '#E8EAF2'; cx.fillText(txt, x + 5, y + 4);
+}
+const rgba = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${n>>16},${(n>>8)&255},${n&255},${a})`; };
+const ptTime = ms => DT.fromMillis(ms).setZone('America/Los_Angeles').toFormat(CH.tf === '1h' ? 'ccc HH:mm' : 'HH:mm');
+
+// Which trade levels to show right now: open trade > SET LIMIT > GET READY > none
+function activeLevels(){
+  const d = chartStatus; if(!d) return null;
+  const p = d.params || {}, stopPts = p.stop_pts || 0, tgtPts = p.target1_pts || 0;
+  const a = (d.alerts || [])[0];
+  if(a && a.ts){
+    const t0 = DT.fromISO(a.ts).toMillis(), sgn = a.direction === 'LONG' ? 1 : -1;
+    const after = CH.pts.filter(q => q.x >= t0);
+    const hit = after.some(q => sgn * (q.y - a.t1) >= 0 || sgn * (q.y - a.stop) <= 0);
+    if(!hit && Date.now() - t0 < 6 * 3600e3)
+      return {kind:'trade', dir:a.direction, lvl:a.entry, stop:a.stop, tgt:a.t1, from:t0};
+  }
+  const s = d.pending ? 'limit' : d.early ? 'ready' : null;
+  if(!s) return null;
+  const e = d.pending || d.early, sgn = e.direction === 'LONG' ? 1 : -1;
+  return {kind:s, dir:e.direction, lvl:e.level, stop:e.level - sgn*stopPts, tgt:e.level + sgn*tgtPts, from:null};
 }
 
-function channelSeries(reg, t0ms, t1ms, k){
-  // regression line in time-space: slope is pts per 1h bar ≈ pts per hour
-  const anchor = DT.fromISO(reg.fitted_last_ts).toMillis();
-  const val = t => reg.fitted_last + reg.slope * ((t - anchor) / 3600000) + k * reg.resid_std;
-  return [{x:t0ms, y:val(t0ms)}, {x:t1ms, y:val(t1ms)}];
+function drawBias(tm){
+  const b = chartStatus && chartStatus.bias, need = (chartStatus && chartStatus.params || {}).bias_min_pct || 60;
+  const pct = b ? b.pct : 0, dir = b ? b.direction : null;
+  CH.biasShown += (pct - CH.biasShown) * 0.12;
+  const x0 = 12, bw = 16, top = 44, bot = CH.H - 44, segs = 20, gap = 3;
+  const sh = ((bot - top) - gap*(segs - 1)) / segs, lit = Math.round(CH.biasShown / 5);
+  const armed = !!(b && b.quality_ok), up = dir !== 'SHORT';
+  const on = armed ? (up ? css('--long') : css('--short')) : css('--amber');
+  const sweep = Math.floor((tm / 90) % (segs + 6));
+  for(let k = 0; k < segs; k++){
+    const y = bot - (k + 1)*sh - k*gap;
+    let c = css('--inset');
+    if(k < lit) c = (k === sweep || k === sweep - 1) ? rgba(on, 0.55) : on;
+    cx.fillStyle = c; cx.fillRect(x0, y, bw, sh);
+  }
+  const ty = bot - (bot - top) * need / 100;
+  cx.fillStyle = css('--text'); cx.fillRect(x0 - 3, ty - 0.75, bw + 6, 1.5);
+  cx.beginPath(); cx.moveTo(x0 + bw + 3, ty); cx.lineTo(x0 + bw + 9, ty - 4); cx.lineTo(x0 + bw + 9, ty + 4); cx.fill();
+  cx.font = '11px ' + css('--mono'); cx.fillStyle = css('--muted'); cx.fillText(String(need), x0 + bw + 11, ty + 4);
+  cx.font = '15px ' + css('--mono'); cx.fillStyle = armed ? on : css('--text');
+  cx.fillText(Math.round(CH.biasShown) + '%', x0 - 2, top - 22);
+  cx.font = '11px ' + css('--mono'); cx.fillStyle = armed ? on : css('--muted');
+  cx.fillText(!dir ? '— FLAT' : (up ? '▲ ' : '▼ ') + (armed ? 'ARMED' : dir), x0 - 2, top - 8);
+  cx.fillStyle = css('--muted'); cx.fillText('bias', x0 - 1, bot + 16);
 }
 
-let chartTF = '5m';
-async function refreshChart(){
-  try{
-    const r = await fetch('/api/chart?tf=' + chartTF); const d = await r.json();
-    if(!d.chart.t.length) return;
-    const pts = d.chart.t.map((t,i)=>({x:DT.fromISO(t).toMillis(), y:d.chart.c[i]}));
-    const t0 = pts[0].x, t1 = pts[pts.length-1].x;
-    chart.data.datasets[0].data = pts;
-    const reg = d.regime;
-    if(reg){
-      chart.data.datasets[1].data = channelSeries(reg,t0,t1,0);
-      chart.data.datasets[2].data = channelSeries(reg,t0,t1, 1);
-      chart.data.datasets[3].data = channelSeries(reg,t0,t1,-1);
-      chart.data.datasets[4].data = channelSeries(reg,t0,t1, 2.5);
-      chart.data.datasets[5].data = channelSeries(reg,t0,t1,-2.5);
-      // shade the active pullback zone (midline +0.25σ down to −2.75σ, trend-relative)
-      if(reg.quality_ok && reg.trend !== 'FLAT'){
-        const sgn = reg.trend === 'UP' ? -1 : 1;   // pullback side is against the trend
-        chart.data.datasets[6].data = channelSeries(reg,t0,t1, -sgn*0.25);
-        chart.data.datasets[7].data = channelSeries(reg,t0,t1, sgn*2.75);
-      } else {
-        chart.data.datasets[6].data = []; chart.data.datasets[7].data = [];
+function drawChart(tm){
+  if(!CH.drag){ CH.yaw += (CH.yawT - CH.yaw) * 0.15; CH.pitch += (CH.pitchT - CH.pitch) * 0.15; }
+  const W = CH.W, H = CH.H; cx.clearRect(0, 0, W, H);
+  if(chartStatus) drawBias(tm);
+  const P = CH.pts, reg = CH.reg, N = P.length;
+  cx.font = '11px ' + css('--mono');
+  if(N < 2){ cx.fillStyle = css('--muted'); cx.fillText('Waiting for price data…', PADL + 10, H/2); return; }
+  const anchor = reg ? DT.fromISO(reg.fitted_last_ts).toMillis() : 0, sd = reg ? reg.resid_std : 0;
+  const mid = t => reg.fitted_last + reg.slope * ((t - anchor) / 3600000);
+  const lv = activeLevels();
+  let lo = Math.min(...P.map(q => q.y)), hi = Math.max(...P.map(q => q.y));
+  if(reg && sd > 0) [P[0].x, P[N-1].x].forEach(t => { lo = Math.min(lo, mid(t) - 2.5*sd); hi = Math.max(hi, mid(t) + 2.5*sd); });
+  if(lv) [lv.lvl, lv.stop, lv.tgt].forEach(v => { lo = Math.min(lo, v); hi = Math.max(hi, v); });
+  const pad = (hi - lo) * 0.04 + 1; lo -= pad; hi += pad;
+  const X = i => -170 + i * 340 / (N - 1), Y = v => (v - (lo + hi)/2) * (230 / (hi - lo));
+  const amber = css('--amber'), long = css('--long'), short = css('--short'), text = css('--text');
+  const zoneOn = reg && reg.quality_ok && reg.trend !== 'FLAT' && sd > 0;
+  const inZone = z => zoneOn && (reg.trend === 'UP' ? (z <= 0.25 && z >= -2.75) : (z >= -0.25 && z <= 2.75));
+
+  // sigma field on the back wall
+  if(reg && sd > 0){
+    const rows = 26, step = Math.max(1, Math.ceil(N / 100));
+    for(let i = 0; i < N - 1; i += step){
+      const j = Math.min(N - 1, i + step), m = mid(P[i].x);
+      for(let r = 0; r < rows; r++){
+        const v1 = hi - r*(hi - lo)/rows, v2 = hi - (r + 1)*(hi - lo)/rows, z = ((v1 + v2)/2 - m) / sd;
+        const a = Math.max(0, 0.2 - Math.abs(z) * 0.05);
+        quad(proj(X(i), Y(v1), ZB), proj(X(j) + 0.6, Y(v1), ZB), proj(X(j) + 0.6, Y(v2) - 0.6, ZB), proj(X(i), Y(v2) - 0.6, ZB),
+             inZone(z) ? rgba(long, (0.07 + a*0.5).toFixed(3)) : rgba(amber, a.toFixed(3)));
       }
     }
-    chart.update('none');
+    const band = (k, alpha, dash) => {
+      poly(P.map((q, i) => proj(X(i), Y(mid(q.x) + k*sd), ZF)), rgba(amber, alpha), 1, dash);
+      poly(P.map((q, i) => proj(X(i), Y(mid(q.x) + k*sd), ZB)), rgba(amber, alpha * 0.4), 1, dash);
+    };
+    band(-2.5, 0.35, [2,4]); band(-1, 0.55, [4,4]); band(0, 1, []); band(1, 0.55, [4,4]); band(2.5, 0.35, [2,4]);
+  }
+
+  // trade levels, only while there is a live setup or open trade
+  if(lv){
+    const dim = lv.kind === 'ready';
+    let a = Math.max(0, N - 16);
+    if(lv.from){ const k = P.findIndex(q => q.x >= lv.from); if(k >= 0) a = Math.min(k, N - 2); }
+    const b = N - 1, blue = '#5B8DEF';
+    if(lv.kind === 'trade'){
+      quad(proj(X(a), Y(lv.lvl), ZF), proj(X(b), Y(lv.lvl), ZF), proj(X(b), Y(lv.tgt), ZF), proj(X(a), Y(lv.tgt), ZF), rgba(long, 0.10));
+      quad(proj(X(a), Y(lv.stop), ZF), proj(X(b), Y(lv.stop), ZF), proj(X(b), Y(lv.lvl), ZF), proj(X(a), Y(lv.lvl), ZF), rgba(short, 0.10));
+    }
+    [[lv.lvl, blue, lv.kind === 'trade' ? 'entry' : 'limit'], [lv.stop, short, 'stop'], [lv.tgt, long, 'target']].forEach(([v, c, l]) => {
+      if(!dim) quad(proj(X(a), Y(v), ZF), proj(X(b), Y(v), ZF), proj(X(b), Y(v), ZB), proj(X(a), Y(v), ZB), rgba(c, 0.08));
+      poly([proj(X(a), Y(v), ZF), proj(X(b), Y(v), ZF)], rgba(c, dim ? 0.55 : 1), 1.2,
+           dim ? [2,4] : lv.kind === 'trade' ? [] : [6,4]);
+      const q = proj(X(a), Y(v), ZF), t = `${l} ${v.toFixed(2)}` + (dim && l === 'limit' ? ' if it holds' : '');
+      cx.fillStyle = rgba(c, dim ? 0.7 : 1); cx.fillText(t, q[0] - cx.measureText(t).width - 6, q[1] + 4);
+    });
+  }
+
+  // price: curtain, back-wall shadow, line
+  for(let i = 0; i < N; i += 3) poly([proj(X(i), Y(P[i].y), ZF), proj(X(i), Y(lo), ZF)], rgba(text, 0.05));
+  poly(P.map((q, i) => proj(X(i), Y(q.y), ZB)), rgba(text, 0.18), 1.2);
+  let hv = null;
+  if(CH.mx != null && !CH.drag){
+    let bd = 1e9;
+    P.forEach((q, i) => { const d = Math.abs(proj(X(i), Y(q.y), ZF)[0] - CH.mx); if(d < bd){ bd = d; hv = i; } });
+  }
+  hoverIdx = hv;
+  const cut = hv ?? N - 1;
+  poly(P.slice(0, cut + 1).map((q, i) => proj(X(i), Y(q.y), ZF)), text, 2);
+  if(hv != null) poly(P.slice(cut).map((q, j) => proj(X(cut + j), Y(q.y), ZF)), '#3A4258', 2);
+
+  // axes
+  const XR = 175;
+  poly([proj(XR, Y(lo), ZF), proj(XR, Y(hi), ZF)], css('--line'));
+  poly([proj(-170, Y(lo), ZF), proj(XR, Y(lo), ZF)], css('--line'));
+  cx.fillStyle = css('--muted');
+  const span = hi - lo, stepP = span > 120 ? 25 : span > 60 ? 10 : 5;
+  for(let v = Math.ceil(lo / stepP) * stepP; v <= hi; v += stepP){ const q = proj(XR, Y(v), ZF); cx.fillText(v.toFixed(0), q[0] + 6, q[1] + 4); }
+  const tStep = Math.max(1, Math.round(N / 6));
+  for(let i = 0; i < N; i += tStep){ const q = proj(X(i), Y(lo), ZF); cx.fillText(ptTime(P[i].x), q[0] - 18, q[1] + 16); }
+
+  // cursor dot (always green, pulsing) + crosshair tags
+  const c = P[cut], pt = proj(X(cut), Y(c.y), ZF), ph = (tm % 1400) / 1400;
+  if(hv != null){
+    poly([pt, proj(X(cut), Y(lo), ZF)], rgba(long, 0.55), 1, [3,3]);
+    poly([pt, proj(XR, Y(c.y), ZF)], rgba(long, 0.55), 1, [3,3]);
+    const ax = proj(XR, Y(c.y), ZF); tagBox(ax[0] + 2, ax[1], c.y.toFixed(2), '#1D6B52');
+    const tx = proj(X(cut), Y(lo), ZF), tt = ptTime(c.x); tagBox(tx[0] - (cx.measureText(tt).width + 10)/2, tx[1] + 14, tt, '#1D6B52');
+    $('lastPx').textContent = c.y.toFixed(2);
+  }
+  cx.beginPath(); cx.arc(pt[0], pt[1], 4 + ph*16, 0, 7); cx.strokeStyle = rgba(long, (1 - ph).toFixed(2)); cx.lineWidth = 2; cx.stroke();
+  cx.lineWidth = 1; cx.beginPath(); cx.arc(pt[0], pt[1], 5, 0, 7); cx.fillStyle = long; cx.fill();
+
+  // readout
+  const z = reg && sd > 0 ? (c.y - mid(c.x)) / sd : null;
+  const read = `${DT.fromMillis(c.x).setZone('America/Los_Angeles').toFormat('ccc HH:mm')} PT` +
+    (z != null ? ` · z ${z >= 0 ? '+' : '−'}${Math.abs(z).toFixed(1)}σ` : '') +
+    (z != null && inZone(z) ? ' · in pullback zone' : '') + (hv == null ? ' · live' : '');
+  cx.font = '12px ' + css('--mono'); cx.fillStyle = css('--muted'); cx.fillText(read, PADL, 16);
+}
+(function loop(tm){ drawChart(tm || 0); requestAnimationFrame(loop); })();
+
+async function refreshChart(){
+  try{
+    const r = await fetch('/api/chart?tf=' + CH.tf); const d = await r.json();
+    CH.pts = d.chart.t.map((t, i) => ({x: DT.fromISO(t).toMillis(), y: d.chart.c[i]}));
+    CH.reg = d.regime || null;
   }catch(e){ console.error(e); }
 }
-
 function setFeed(status, updatedIso, detail){
   const dot = $('feedDot'), txt = $('feedText');
   const cls = status==='live' ? 'live' : status==='stale' ? 'stale'
@@ -432,6 +498,7 @@ async function refreshStatus(){
   try{
     const r = await fetch('/api/status'); const d = await r.json();
     const p = d.params || {};
+        chartStatus = d;
     const hb = d.loop && d.loop.ts ? Math.round((Date.now() - DT.fromISO(d.loop.ts).toMillis()) / 1000) : null;
     const stalled = hb != null && hb > 120;
     setFeed(stalled ? 'stale' : d.feed.status, d.price_updated, stalled ? `scanner heartbeat ${hb}s ago` : d.feed.detail);
@@ -563,16 +630,10 @@ async function refreshStatus(){
     setFeed('error', null); console.error(e);
   }
 }
-buildChart();
-$('chart').addEventListener('mouseleave', () => {
-  hoverIdx = null;
-  $('lastPx').textContent = lastPrice != null ? lastPrice.toFixed(2) : '——.—';
-});
-$('tfSel').addEventListener('change', e => { chartTF = e.target.value; refreshChart(); });
+$('tfSel').addEventListener('change', e => { CH.tf = e.target.value; refreshChart(); });
 refreshStatus(); refreshChart();
 setInterval(refreshStatus, 10000);   // price/status every 10s
 setInterval(refreshChart, 30000);    // chart + channel every 30s
-(function pulse(){ if(chart) chart.draw(); requestAnimationFrame(pulse); })();
 </script>
 </body>
 </html>
