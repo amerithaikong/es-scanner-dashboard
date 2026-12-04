@@ -742,6 +742,7 @@ def maybe_alert(direction, conf, bias, trig):
     print("ALERT\n" + body)
     send_sms(body)
     push(f"ENTER {direction} ES @ {entry:.2f}",
+         (f"Price now {trig['px_now']:.2f}\n" if trig.get("px_now") else "") +
          f"Stop {stop:.2f} | Target {t1:.2f} | Confidence {conf:.0f}%\n{lag_text()}",
          "urgent", "rotating_light")
     return True
@@ -1060,8 +1061,27 @@ def _tv_frame(minutes):
         {"Open": "first", "High": "max", "Low": "min", "Close": "last",
          "Volume": "sum"}).dropna(subset=["Close"])
     agg = agg[agg.index >= df.index[0].ceil(f"{minutes}min")]
-    return agg if len(agg) else None
+    if not len(agg):
+        return None
+    # When the last 1m bar of the newest bucket is in, that bucket is finished.
+    # Add an empty forming bucket so it counts as closed now, not a minute later.
+    nxt = agg.index[-1] + pd.Timedelta(minutes=minutes)
+    if df.index[-1] + pd.Timedelta(minutes=1) >= nxt:
+        c = float(agg["Close"].iloc[-1])
+        agg.loc[nxt] = [c, c, c, c, 0.0]
+    return agg
 
+
+def _tv_range_since(since_s):
+    """Low and high of the TradingView 1m bars that closed after since_s
+    (epoch seconds). None if the feed is down; (None, None) if no bar yet."""
+    if since_s is None or not _tv_newest():
+        return None
+    with _tv_lock:
+        bars = [v for k, v in _tv["bars"].items() if k / 1000 + 60 > since_s]
+    if not bars:
+        return (None, None)
+    return min(b[2] for b in bars), max(b[1] for b in bars)
 
 def fetch(interval: str, period: str) -> pd.DataFrame:
     df = yahoo_chart(interval, period, session =_scanner_session)
@@ -1232,8 +1252,13 @@ def scanner_loop():
             if pend:
                 bar = ltf.iloc[-1]          # forming 5m bar
                 lvl, d = pend["level"], pend["direction"]
-                touched = (float(bar["Low"]) <= lvl + RETEST_TOL if d == "LONG"
-                           else float(bar["High"]) >= lvl - RETEST_TOL)
+                rng = _tv_range_since(pend.get("since"))
+                if rng is None:     # no real-time bars: judge the whole forming 5m bar
+                    lo, hi = float(bar["Low"]), float(bar["High"])
+                else:               # only price action after SET LIMIT went out counts
+                    lo, hi = rng
+                touched = (lo is not None and
+                           (lo <= lvl + RETEST_TOL if d == "LONG" else hi >= lvl - RETEST_TOL))
                 px_now = float(bar["Close"])
                 close_enough = (RETEST_CHASE_PTS > 0 and
                                 abs(px_now - lvl) <= RETEST_CHASE_PTS and
@@ -1263,6 +1288,7 @@ def scanner_loop():
                     STATE["ext_z"] = bias["z"] 
                 elif touched:
                     t2 = dict(pend["trig"]); t2["entry"] = lvl; t2["limit"] = lvl
+                    t2["px_now"] = px_now
                     if maybe_alert(d, pend["conf"], pend["bias"], t2):
                         setup = None
                         STATE["ext_z"] = bias["z"]
@@ -1291,6 +1317,8 @@ def scanner_loop():
                             "direction": setup["direction"], "level": trig["level"],
                             "sig_close": trig["entry"], "conf": conf,
                             "created_at": now, "expires_at": now + RETEST_BARS * 300,
+                            "since": (datetime.fromisoformat(data_info()["data_ts"]).timestamp()
+                                      if data_info()["data_ts"] else None),
                             "bias": bias, "trig": trig}
                         print(f"[retest] {setup['direction']} trigger at {trig['entry']}, "
                               f"waiting for {trig['level']} ({RETEST_BARS} bars)", flush=True)
