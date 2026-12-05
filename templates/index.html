@@ -249,7 +249,7 @@ const pts = n => Number(n).toFixed(2).replace(/\.?0+$/, '');
 
 // ---- Price chart: line + regression channel + sigma field, flat or tilted 3D ----
 const CH = { pts: [], reg: null, tf: '5m', yaw: -0.5, pitch: 0.3, yawT: -0.5, pitchT: 0.3,
-             zoom: 1, drag: null, mx: null, flat: false, biasShown: 0, W: 0, H: 0 };
+             zoom: 1, drag: null, mx: null, flat: false, biasShown: 0, W: 0, H: 0, ruler: null, sx: [] };
 const cv = $('chart'), cx = cv.getContext('2d');
 function sizeChart(){
   const r = cv.getBoundingClientRect(); CH.W = r.width; CH.H = r.height;
@@ -263,10 +263,15 @@ function setFlat(on){
   $('viewBtn').textContent = on ? '3D view' : 'Flat view';
 }
 $('viewBtn').addEventListener('click', () => setFlat(!CH.flat));
-cv.addEventListener('mousedown', e => { CH.drag = [e.clientX, e.clientY]; cv.style.cursor = 'grabbing'; });
-addEventListener('mouseup', () => { CH.drag = null; cv.style.cursor = 'crosshair'; });
+cv.addEventListener('mousedown', e => {
+  const m = e.clientX - cv.getBoundingClientRect().left;
+  if(e.shiftKey && CH.sx.length){ const t = CH.pts[nearestIdx(m)].x; CH.ruler = {ta: t, tb: t, on: true}; return; }
+  CH.ruler = null; CH.drag = [e.clientX, e.clientY]; cv.style.cursor = 'grabbing';
+});
+addEventListener('mouseup', () => { CH.drag = null; if(CH.ruler) CH.ruler.on = false; cv.style.cursor = 'crosshair'; });
 cv.addEventListener('mousemove', e => {
   CH.mx = e.clientX - cv.getBoundingClientRect().left;
+  if(CH.ruler && CH.ruler.on){ CH.ruler.tb = CH.pts[nearestIdx(CH.mx)].x; return; }
   if(!CH.drag) return;
   CH.yaw += (e.clientX - CH.drag[0]) * 0.008;
   CH.pitch = Math.max(-0.15, Math.min(1.05, CH.pitch + (e.clientY - CH.drag[1]) * 0.006));
@@ -280,6 +285,12 @@ cv.addEventListener('mouseleave', () => {
 cv.addEventListener('wheel', e => {
   e.preventDefault(); CH.zoom = Math.max(0.7, Math.min(1.8, CH.zoom * (e.deltaY < 0 ? 1.07 : 0.94)));
 }, {passive:false});
+function nearestIdx(m){
+  let bd = 1e9, bi = CH.sx.length - 1;
+  CH.sx.forEach((x, i) => { const d = Math.abs(x - m); if(d < bd){ bd = d; bi = i; } });
+  return Math.max(0, Math.min(bi, CH.pts.length - 1));
+}
+addEventListener('keydown', e => { if(e.key === 'Escape') CH.ruler = null; });
 
 const ZF = -45, ZB = 45, PADL = 78, PADR = 70;
 function proj(x, y, z){
@@ -408,11 +419,9 @@ function drawChart(tm){
   // price: curtain, back-wall shadow, line
   for(let i = 0; i < N; i += 3) poly([proj(X(i), Y(P[i].y), ZF), proj(X(i), Y(lo), ZF)], rgba(text, 0.05));
   poly(P.map((q, i) => proj(X(i), Y(q.y), ZB)), rgba(text, 0.18), 1.2);
+  CH.sx = P.map((q, i) => proj(X(i), Y(q.y), ZF)[0]);
   let hv = null;
-  if(CH.mx != null && !CH.drag){
-    let bd = 1e9;
-    P.forEach((q, i) => { const d = Math.abs(proj(X(i), Y(q.y), ZF)[0] - CH.mx); if(d < bd){ bd = d; hv = i; } });
-  }
+  if(CH.mx != null && !CH.drag && !(CH.ruler && CH.ruler.on)) hv = nearestIdx(CH.mx);
   hoverIdx = hv;
   const cut = hv ?? N - 1;
   poly(P.slice(0, cut + 1).map((q, i) => proj(X(i), Y(q.y), ZF)), text, 2);
@@ -439,7 +448,22 @@ function drawChart(tm){
   }
   cx.beginPath(); cx.arc(pt[0], pt[1], 4 + ph*16, 0, 7); cx.strokeStyle = rgba(long, (1 - ph).toFixed(2)); cx.lineWidth = 2; cx.stroke();
   cx.lineWidth = 1; cx.beginPath(); cx.arc(pt[0], pt[1], 5, 0, 7); cx.fillStyle = long; cx.fill();
-
+    // ruler (shift-drag): points, time and sigma between two points
+  if(CH.ruler){
+    const idx = t => { const k = P.findIndex(q => q.x >= t); return k < 0 ? N - 1 : k; };
+    const ia = idx(CH.ruler.ta), ib = idx(CH.ruler.tb);
+    const pa = proj(X(ia), Y(P[ia].y), ZF), pb = proj(X(ib), Y(P[ib].y), ZF);
+    const dp = P[ib].y - P[ia].y, mins = Math.round(Math.abs(P[ib].x - P[ia].x) / 60000);
+    const dur = mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins} min`;
+    const txt = `${dp >= 0 ? '+' : '−'}${Math.abs(dp).toFixed(2)} pts · ${dur}` +
+      (sd > 0 ? ` · ${dp >= 0 ? '+' : '−'}${Math.abs(dp / sd).toFixed(1)}σ` : '');
+    poly([pa, pb], text, 1.5, [5,3]);
+    [pa, pb].forEach(q => { cx.beginPath(); cx.arc(q[0], q[1], 3.5, 0, 7); cx.fillStyle = text; cx.fill(); });
+    cx.font = '11px ' + css('--mono'); const w = cx.measureText(txt).width + 12;
+    const bx = Math.min(pb[0] + 8, W - w - 4);
+    cx.fillStyle = dp >= 0 ? '#1D6B52' : '#7A2328'; cx.fillRect(bx, pb[1] - 26, w, 20);
+    cx.fillStyle = '#E8EAF2'; cx.fillText(txt, bx + 6, pb[1] - 12);
+  }
   // readout
   const z = reg && sd > 0 ? (c.y - mid(c.x)) / sd : null;
   const read = `${DT.fromMillis(c.x).setZone('America/Los_Angeles').toFormat('ccc HH:mm')} PT` +
@@ -630,7 +654,7 @@ async function refreshStatus(){
     setFeed('error', null); console.error(e);
   }
 }
-$('tfSel').addEventListener('change', e => { CH.tf = e.target.value; refreshChart(); });
+$('tfSel').addEventListener('change', e => { CH.tf = e.target.value; CH.ruler = null; refreshChart(); });
 refreshStatus(); refreshChart();
 setInterval(refreshStatus, 10000);   // price/status every 10s
 setInterval(refreshChart, 30000);    // chart + channel every 30s
