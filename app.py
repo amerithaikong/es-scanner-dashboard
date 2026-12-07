@@ -1083,8 +1083,24 @@ def _tv_range_since(since_s):
         return (None, None)
     return min(b[2] for b in bars), max(b[1] for b in bars)
 
+_yh_cache = {}   # (interval, period) -> (fetched_at, frame): last good Yahoo history
+YH_LIVE_REFRESH = int(os.environ.get("YH_LIVE_REFRESH", 600))  # s between Yahoo refreshes while TV is live
+
+
 def fetch(interval: str, period: str) -> pd.DataFrame:
-    df = yahoo_chart(interval, period, session =_scanner_session)
+    key, now_s, tv_live = (interval, period), time.time(), bool(_tv_newest())
+    hit = _yh_cache.get(key)
+    if tv_live and interval in ("5m", "1h") and hit and now_s - hit[0] < YH_LIVE_REFRESH:
+        df = hit[1]          # TradingView covers the recent bars; Yahoo history can wait
+    else:
+        try:
+            df = yahoo_chart(interval, period, session =_scanner_session)
+            _yh_cache[key] = (now_s, df)
+        except Exception as e:
+            if not (tv_live and hit and now_s - hit[0] < 6 * 3600):
+                raise
+            print(f"[warn] yahoo {interval} failed, using cached history: {type(e).__name__}", flush=True)
+            df = hit[1]      # Yahoo is limiting us: keep going on cached history + live TV bars
     if interval not in ("5m", "1h"):
         return df
     # 1) TradingView real-time bars, when the webhook feed is live
